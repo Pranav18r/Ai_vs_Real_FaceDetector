@@ -1,0 +1,431 @@
+"""
+face_cropper.py
+================
+Production-grade face cropping utility for deep-learning dataset preprocessing.
+
+Given an arbitrary input image (any resolution, any number of people, any
+framing from close-up to full-body), this module detects the most relevant
+human face, computes a square crop window around it with sensible margins
+for hair / chin / neck, and resizes the result to a requested square
+output resolution using high-quality interpolation -- without ever
+stretching, squeezing, or distorting the image.
+
+Dependencies: opencv-python, numpy, mediapipe==0.10.14 (or any version <=0.10.14
+that still exposes the legacy `mp.solutions.face_detection` API -- versions
+>=0.10.15 removed it in favor of a Task-based API requiring a separately
+downloaded .tflite model file, so pin the version below unless you migrate
+to the Task API).
+
+    pip install opencv-python numpy "mediapipe==0.10.14"
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+import cv2
+import numpy as np
+import mediapipe as mp
+
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------- #
+# Data structures
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class FaceDetection:
+    """A single detected face in pixel coordinates (relative to the source image)."""
+
+    x_min: int
+    y_min: int
+    width: int
+    height: int
+    confidence: float
+
+    @property
+    def x_max(self) -> int:
+        return self.x_min + self.width
+
+    @property
+    def y_max(self) -> int:
+        return self.y_min + self.height
+
+    @property
+    def area(self) -> int:
+        return self.width * self.height
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return (self.x_min + self.width / 2.0, self.y_min + self.height / 2.0)
+
+
+class NoFaceDetectedError(RuntimeError):
+    """Raised when no face can be found in the supplied image."""
+
+
+# --------------------------------------------------------------------------- #
+# Face detection
+# --------------------------------------------------------------------------- #
+
+def _detect_faces(
+    image_rgb: np.ndarray,
+    min_confidence: float = 0.5,
+) -> list[FaceDetection]:
+    """
+    Detect faces in an RGB image using MediaPipe's Face Detection model.
+
+    MediaPipe's short/full-range BlazeFace models handle rotated heads,
+    side profiles, small faces, and partial occlusion far better than
+    Haar cascades, while staying dependency-light compared to
+    RetinaFace/InsightFace (which require heavier ONNX/torch stacks).
+
+    Args:
+        image_rgb: Input image as an RGB numpy array (H, W, 3).
+        min_confidence: Minimum detection confidence to keep a face.
+
+    Returns:
+        A list of FaceDetection objects, one per detected face.
+    """
+    height, width = image_rgb.shape[:2]
+    detections: list[FaceDetection] = []
+
+    mp_face_detection = mp.solutions.face_detection
+
+    # model_selection=1 -> "full range" model, better for smaller / farther faces
+    # (in addition to model_selection=0 "short range") -- we run both passes
+    # and merge results so we catch both close-up and small/far faces.
+    for model_selection in (1, 0):
+        with mp_face_detection.FaceDetection(
+            model_selection=model_selection,
+            min_detection_confidence=min_confidence,
+        ) as detector:
+            result = detector.process(image_rgb)
+            if not result.detections:
+                continue
+
+            for det in result.detections:
+                box = det.location_data.relative_bounding_box
+                confidence = det.score[0] if det.score else 0.0
+
+                # Convert relative (0-1) coordinates to absolute pixel coordinates.
+                x_min = int(round(box.xmin * width))
+                y_min = int(round(box.ymin * height))
+                box_width = int(round(box.width * width))
+                box_height = int(round(box.height * height))
+
+                # Clamp to image bounds -- MediaPipe can return slightly
+                # out-of-frame boxes near edges.
+                x_min = max(0, x_min)
+                y_min = max(0, y_min)
+                box_width = min(box_width, width - x_min)
+                box_height = min(box_height, height - y_min)
+
+                if box_width <= 0 or box_height <= 0:
+                    continue
+
+                detections.append(
+                    FaceDetection(x_min, y_min, box_width, box_height, confidence)
+                )
+
+    return _deduplicate_detections(detections)
+
+
+def _deduplicate_detections(
+    detections: list[FaceDetection],
+    iou_threshold: float = 0.5,
+) -> list[FaceDetection]:
+    """
+    Merge duplicate detections (from running two MediaPipe model passes)
+    using simple greedy Non-Maximum Suppression on IoU.
+    """
+    if not detections:
+        return []
+
+    detections_sorted = sorted(detections, key=lambda d: d.confidence, reverse=True)
+    kept: list[FaceDetection] = []
+
+    for candidate in detections_sorted:
+        if all(_iou(candidate, existing) < iou_threshold for existing in kept):
+            kept.append(candidate)
+
+    return kept
+
+
+def _iou(a: FaceDetection, b: FaceDetection) -> float:
+    """Intersection-over-union of two face boxes."""
+    inter_x_min = max(a.x_min, b.x_min)
+    inter_y_min = max(a.y_min, b.y_min)
+    inter_x_max = min(a.x_max, b.x_max)
+    inter_y_max = min(a.y_max, b.y_max)
+
+    inter_width = max(0, inter_x_max - inter_x_min)
+    inter_height = max(0, inter_y_max - inter_y_min)
+    inter_area = inter_width * inter_height
+
+    union_area = a.area + b.area - inter_area
+    if union_area <= 0:
+        return 0.0
+    return inter_area / union_area
+
+
+# --------------------------------------------------------------------------- #
+# Face selection
+# --------------------------------------------------------------------------- #
+
+def _select_best_face(
+    faces: Sequence[FaceDetection],
+    image_shape: tuple[int, int],
+) -> FaceDetection:
+    """
+    Choose the single most relevant face when multiple are detected.
+
+    Priority (highest weight first):
+      1. Largest face area (the primary subject is usually the biggest face)
+      2. Highest detection confidence
+      3. Closest to the image center
+
+    We combine these into a single sort key rather than a hard cascade,
+    normalizing each factor to comparable ranges so that area dominates
+    but confidence and centrality still break close ties sensibly.
+    """
+    height, width = image_shape[:2]
+    image_center = (width / 2.0, height / 2.0)
+    max_possible_area = float(width * height)
+    max_possible_distance = float(np.hypot(width, height))
+
+    def sort_key(face: FaceDetection) -> tuple[float, float, float]:
+        normalized_area = face.area / max_possible_area
+        normalized_confidence = face.confidence
+        cx, cy = face.center
+        distance_to_center = np.hypot(cx - image_center[0], cy - image_center[1])
+        normalized_centrality = 1.0 - (distance_to_center / max_possible_distance)
+        return (normalized_area, normalized_confidence, normalized_centrality)
+
+    return max(faces, key=sort_key)
+
+
+# --------------------------------------------------------------------------- #
+# Crop window computation
+# --------------------------------------------------------------------------- #
+
+def _compute_crop_window(
+    face: FaceDetection,
+    image_shape: tuple[int, int],
+    top_margin_ratio: float = 0.35,
+    bottom_margin_ratio: float = 0.45,
+    side_margin_ratio: float = 0.25,
+) -> tuple[int, int, int, int]:
+    """
+    Expand the raw face bounding box into a square crop window that
+    includes hair, ears, forehead, chin, and a bit of neck/shoulder --
+    a "profile photo" style crop rather than a tight face-only crop.
+
+    Margins are expressed as a fraction of the face box's own
+    width/height, then the box is grown to a square, then clamped
+    (and shifted, not padded) to stay inside the image.
+
+    Returns:
+        (x_min, y_min, x_max, y_max) integer pixel coordinates of the
+        square crop window.
+    """
+    image_height, image_width = image_shape[:2]
+
+    # 1. Expand asymmetrically: more room above (hair) and below (chin/neck)
+    #    than to the sides.
+    expanded_x_min = face.x_min - side_margin_ratio * face.width
+    expanded_x_max = face.x_max + side_margin_ratio * face.width
+    expanded_y_min = face.y_min - top_margin_ratio * face.height
+    expanded_y_max = face.y_max + bottom_margin_ratio * face.height
+
+    box_width = expanded_x_max - expanded_x_min
+    box_height = expanded_y_max - expanded_y_min
+
+    # 2. Force a square crop by growing the shorter side around the
+    #    same center point (never shrinking -- we only ever expand).
+    side_length = max(box_width, box_height)
+    center_x = (expanded_x_min + expanded_x_max) / 2.0
+    center_y = (expanded_y_min + expanded_y_max) / 2.0
+
+    # 3. Bias the vertical center upward slightly so the eyes end up in
+    #    the upper third of the final crop rather than dead center --
+    #    this matches conventional profile-photo composition.
+    #    We do this by shifting the window's vertical center up by a
+    #    fraction of the side length before squaring it off.
+    vertical_bias = 0.08 * side_length
+    center_y -= vertical_bias
+
+    half = side_length / 2.0
+    x_min = center_x - half
+    x_max = center_x + half
+    y_min = center_y - half
+    y_max = center_y + half
+
+    # 4. Clamp to image bounds by *shifting* the window (preserving its
+    #    size) rather than padding with black pixels wherever possible.
+    if x_min < 0:
+        x_max -= x_min  # shift right
+        x_min = 0
+    if y_min < 0:
+        y_max -= y_min  # shift down
+        y_min = 0
+    if x_max > image_width:
+        x_min -= (x_max - image_width)  # shift left
+        x_max = image_width
+    if y_max > image_height:
+        y_min -= (y_max - image_height)  # shift up
+        y_max = image_height
+
+    # 5. Final clamp: if the square window is simply larger than the
+    #    image itself, clip it to the image and accept a slightly
+    #    smaller (still square, as close as possible) crop.
+    x_min = max(0, x_min)
+    y_min = max(0, y_min)
+    x_max = min(image_width, x_max)
+    y_max = min(image_height, y_max)
+
+    # Re-square after clamping, in case the image itself isn't square
+    # and one axis got clipped more than the other.
+    final_width = x_max - x_min
+    final_height = y_max - y_min
+    final_side = min(final_width, final_height)
+
+    # Recenter a final_side x final_side box within the clamped region.
+    excess_x = final_width - final_side
+    excess_y = final_height - final_side
+    x_min += excess_x / 2.0
+    y_min += excess_y / 2.0
+    x_max = x_min + final_side
+    y_max = y_min + final_side
+
+    return int(round(x_min)), int(round(y_min)), int(round(x_max)), int(round(y_max))
+
+
+# --------------------------------------------------------------------------- #
+# Resize
+# --------------------------------------------------------------------------- #
+
+def _resize_high_quality(image: np.ndarray, target_size: tuple[int, int]) -> np.ndarray:
+    """
+    Resize a (square) cropped image to the requested output size using
+    interpolation appropriate to the resize direction:
+      - INTER_AREA when shrinking (best anti-aliasing for downscaling)
+      - INTER_LANCZOS4 when enlarging (sharper than plain cubic)
+
+    Since the crop window is already square and the target size is
+    square, this never distorts the aspect ratio.
+    """
+    current_height, current_width = image.shape[:2]
+    target_width, target_height = target_size
+
+    is_shrinking = target_width < current_width or target_height < current_height
+    interpolation = cv2.INTER_AREA if is_shrinking else cv2.INTER_LANCZOS4
+
+    return cv2.resize(image, (target_width, target_height), interpolation=interpolation)
+
+
+# --------------------------------------------------------------------------- #
+# Public API
+# --------------------------------------------------------------------------- #
+
+def crop_face(
+    path: str,
+    output_aspect_ratio: tuple[int, int] = (224, 224),
+    min_confidence: float = 0.5,
+    top_margin_ratio: float = 0.35,
+    bottom_margin_ratio: float = 0.45,
+    side_margin_ratio: float = 0.25,
+) -> np.ndarray:
+    """
+    Detect the primary face in an image and return a square, well-framed
+    crop resized to `output_aspect_ratio`.
+
+    Args:
+        path: Path to the source image (any resolution, any orientation).
+        output_aspect_ratio: (width, height) of the desired square output,
+            e.g. (224, 224), (512, 512), (640, 640). Only square sizes are
+            meaningful here since the crop window itself is always square.
+        min_confidence: Minimum MediaPipe detection confidence to accept a face.
+        top_margin_ratio: Extra headroom above the face, as a fraction of
+            face height (hair/forehead).
+        bottom_margin_ratio: Extra room below the face, as a fraction of
+            face height (chin/neck/shoulders).
+        side_margin_ratio: Extra room left/right of the face, as a fraction
+            of face width (ears/hair).
+
+    Returns:
+        An RGB numpy array of shape (output_aspect_ratio[1], output_aspect_ratio[0], 3).
+
+    Raises:
+        FileNotFoundError: If `path` does not point to a readable image.
+        NoFaceDetectedError: If no face could be detected in the image.
+    """
+    image_bgr = cv2.imread(path, cv2.IMREAD_COLOR)
+    if image_bgr is None:
+        raise FileNotFoundError(f"Could not read image at path: {path}")
+
+    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+
+    faces = _detect_faces(image_rgb, min_confidence=min_confidence)
+    if not faces:
+        raise NoFaceDetectedError(f"No face detected in image: {path}")
+
+    best_face = _select_best_face(faces, image_rgb.shape)
+
+    x_min, y_min, x_max, y_max = _compute_crop_window(
+        best_face,
+        image_rgb.shape,
+        top_margin_ratio=top_margin_ratio,
+        bottom_margin_ratio=bottom_margin_ratio,
+        side_margin_ratio=side_margin_ratio,
+    )
+
+    # Slice without copying more than necessary; cv2.resize below will
+    # produce the final owned array.
+    cropped = image_rgb[y_min:y_max, x_min:x_max]
+
+    if cropped.size == 0:
+        raise NoFaceDetectedError(
+            f"Computed crop window was empty for image: {path}"
+        )
+
+    output = _resize_high_quality(cropped, tuple(output_aspect_ratio))
+    return output
+
+
+def crop_face_safe(
+    path: str,
+    output_aspect_ratio: tuple[int, int] = (224, 224),
+    **kwargs,
+) -> Optional[np.ndarray]:
+    """
+    Convenience wrapper around `crop_face` that returns None instead of
+    raising when no face is found -- useful for batch dataset pipelines
+    that want to skip bad images rather than crash.
+    """
+    try:
+        return crop_face(path, output_aspect_ratio, **kwargs)
+    except NoFaceDetectedError as exc:
+        logger.warning(str(exc))
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# Example usage
+# --------------------------------------------------------------------------- #
+
+if __name__ == "__main__":
+    import sys
+
+    logging.basicConfig(level=logging.INFO)
+
+    input_path = sys.argv[1] if len(sys.argv) > 1 else "input.jpg"
+    output_path = sys.argv[2] if len(sys.argv) > 2 else "output.jpg"
+
+    result_rgb = crop_face(input_path, output_aspect_ratio=(224, 224))
+    result_bgr = cv2.cvtColor(result_rgb, cv2.COLOR_RGB2BGR)
+    cv2.imwrite(output_path, result_bgr)
+    print(f"Saved cropped face: {output_path} ({result_rgb.shape[1]}x{result_rgb.shape[0]})")
